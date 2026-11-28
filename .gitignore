@@ -37,3 +37,4 @@ htmlcov/
 
 # Local data (paper cache)
 data/
+.Rhistory
