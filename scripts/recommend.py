@@ -75,7 +75,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     print(f"Top {len(state['final'])}:")
     for rank, rec in enumerate(state["final"], start=1):
-        print(f"{rank}. {rec.paper.title} ({rec.paper.year})")
+        print(
+            f"{rank}. {rec.paper.title} ({rec.paper.year}) [score {rec.critique_score}/3]"
+        )
         print(f"   {rec.paper.url}")
         print(f"   {rec.reason}")
     return 0

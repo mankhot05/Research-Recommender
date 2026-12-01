@@ -1,7 +1,8 @@
 """LLM client setup (OpenAI via langchain-openai) and the agent's two LLM steps.
 
 - rewrite_queries: research question (+ optional feedback) -> arXiv search queries.
-- critique: grade every retrieved paper in one call, plus feedback on what's missing.
+- critique: score every retrieved paper 0-3 in one call, plus feedback on what's
+  missing.
 
 Both use with_structured_output, so the model's reply comes back as a validated
 Pydantic object (SearchPlan / Critique) instead of free text we would have to parse.
@@ -14,34 +15,41 @@ from collections.abc import Sequence
 from langchain_core.language_models import BaseChatModel
 
 from app.config import get_settings
-from app.schemas import Critique, Paper, PaperVerdict, SearchPlan
+from app.schemas import SCORE_RUBRIC, Critique, Paper, PaperVerdict, SearchPlan
 
 REWRITE_SYSTEM_PROMPT = """\
 You turn a research question into search queries for the arXiv API.
 Return 1 to 3 queries. Each query should find a different angle of the question.
 
 arXiv query syntax:
-- Field prefixes: ti: (title), abs: (abstract), cat: (category, e.g. cat:cs.LG)
+- Field prefixes: abs: (abstract), ti: (title), cat: (category, e.g. cat:cs.LG)
 - Boolean operators in capitals: AND, OR, ANDNOT
 - Parentheses for grouping, double quotes for exact phrases
 
+Rules:
+- Prefer abs: over ti:. Abstracts use far more of a paper's vocabulary than
+  titles, so ti: misses many relevant papers.
+- Use at most 2 AND-ed terms per query. An OR group in parentheses or a cat:
+  filter counts as one term. Every extra AND shrinks the results, often to zero.
+- Prefer specific technical phrases over long natural-language sentences.
+
 Examples:
 - abs:"graph neural network" AND abs:molecule
-- (ti:"message passing" OR abs:"message passing") AND cat:cs.LG
+- (abs:"message passing" OR abs:"graph convolution") AND abs:molecule
+- abs:"equivariant neural network" AND cat:cs.LG
 
-Prefer specific technical phrases over long natural-language sentences.
 If feedback on earlier results is given, change or broaden the queries to fix
 what it says is missing. Do not repeat queries that already failed."""
 
-CRITIQUE_SYSTEM_PROMPT = """\
+CRITIQUE_SYSTEM_PROMPT = f"""\
 You review search results for a research question.
 For EVERY paper listed, return a verdict with:
 - arxiv_id: copied exactly from the list
-- relevant: true only if the paper directly helps answer the question
-- reason: one line on why it is or isn't relevant to THIS question
+- score: {SCORE_RUBRIC}
+- reason: one line on why it got that score for THIS question
   (do not just summarize the paper)
 
-Then give overall feedback: which parts of the question the relevant papers
+Then give overall feedback: which parts of the question the papers scored 2 or 3
 do not cover yet (subtopics, methods, time periods, categories), and how the
 search should change to find them."""
 
@@ -84,7 +92,7 @@ def critique(
     *,
     model: BaseChatModel | None = None,
 ) -> Critique:
-    """Grade all papers in one LLM call; returns exactly one verdict per paper."""
+    """Score all papers 0-3 in one LLM call; returns exactly one verdict per paper."""
     if not papers:
         return Critique(verdicts=[], feedback=NO_PAPERS_FEEDBACK)
     listing = "\n\n".join(_format_paper(paper) for paper in papers)
@@ -110,15 +118,13 @@ def _align_verdicts(
 
     LLMs sometimes skip a paper, repeat one, or invent an ID. Unknown IDs are
     dropped, the first verdict for a repeated ID wins, and skipped papers get
-    relevant=False so the graph can rely on every paper having a verdict.
+    score 0 so the graph can rely on every paper having a verdict.
     """
     by_id: dict[str, PaperVerdict] = {}
     for verdict in verdicts:
         by_id.setdefault(verdict.arxiv_id, verdict)
     return [
         by_id.get(paper.arxiv_id)
-        or PaperVerdict(
-            arxiv_id=paper.arxiv_id, relevant=False, reason=NOT_GRADED_REASON
-        )
+        or PaperVerdict(arxiv_id=paper.arxiv_id, score=0, reason=NOT_GRADED_REASON)
         for paper in papers
     ]

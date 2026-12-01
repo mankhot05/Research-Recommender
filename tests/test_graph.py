@@ -65,8 +65,30 @@ def test_good_first_pass_finalizes_after_one_iteration():
         "2401.00006",
         "2401.00004",
     ]
-    assert final[0].score == pytest.approx(0.09)
+    assert final[0].vector_score == pytest.approx(0.09)
+    assert final[0].critique_score == 2
     assert final[0].reason == "reason 2401.00009"
+
+
+def test_finalize_ranks_by_critique_score_then_vector_score():
+    # The fake index scores paper n as n / 100, so paper 4 is the closest vector.
+    store = FakePaperStore([paper(n) for n in range(1, 5)])
+    critic = FakeCritic(
+        [{"2401.00001": 3, "2401.00002": 2, "2401.00003": 2, "2401.00004": 1}]
+    )
+    deps, _ = make_deps(FakeArxiv({}), store, critic)
+
+    result = graph.run_agent(QUESTION, deps=deps, max_iterations=1)
+
+    # The score-3 paper 1 beats score-2 paper 3 despite its lower vector score;
+    # papers 3 and 2 tie on score 2, so vector score orders them; the score-1
+    # (tangential) paper 4 is left out even though it is the closest vector.
+    assert [r.paper.arxiv_id for r in result] == [
+        "2401.00001",
+        "2401.00003",
+        "2401.00002",
+    ]
+    assert [r.critique_score for r in result] == [3, 2, 2]
 
 
 def test_weak_then_good_loops_once_with_feedback():
@@ -144,8 +166,14 @@ def test_retrieve_always_uses_the_original_question_and_k_10():
 
 
 def graded(relevant_count: int, total: int = 10) -> list[GradedPaper]:
+    """relevant_count papers score 2; the rest score 1 (tangential, not relevant)."""
     return [
-        GradedPaper(paper=paper(n), score=0.5, relevant=n <= relevant_count, reason="r")
+        GradedPaper(
+            paper=paper(n),
+            vector_score=0.5,
+            critique_score=2 if n <= relevant_count else 1,
+            reason="r",
+        )
         for n in range(1, total + 1)
     ]
 
@@ -254,3 +282,55 @@ def test_mermaid_diagram_shows_nodes_and_conditional_edges():
         assert node in diagram
     assert "critique -.-> finalize" in diagram
     assert "critique -.-> rewrite_query" in diagram
+
+
+def test_fetch_false_in_state_never_calls_arxiv():
+    arxiv = FakeArxiv({"query 1": [paper(1)]})
+    store = FakePaperStore([paper(n) for n in range(1, 11)])
+    critic = FakeCritic([ids(*range(1, 11))])
+    deps, _ = make_deps(arxiv, store, critic)
+
+    state = graph.invoke_graph(build_graph(deps), QUESTION, fetch=False)
+
+    assert arxiv.calls == []
+    assert store.upserts == []
+    assert len(state["final"]) == graph.TOP_N
+
+
+def test_top_n_limits_the_final_list():
+    store = FakePaperStore([paper(n) for n in range(1, 11)])
+    critic = FakeCritic([ids(*range(1, 11))])
+    deps, _ = make_deps(FakeArxiv({}), store, critic)
+
+    compiled = build_graph(deps)
+    assert len(graph.invoke_graph(compiled, QUESTION, top_n=2)["final"]) == 2
+    assert len(graph.invoke_graph(compiled, QUESTION, top_n=8)["final"]) == 8
+
+
+def test_invoke_graph_rejects_bad_top_n():
+    deps, _ = make_deps(FakeArxiv({}), FakePaperStore(), FakeCritic([set()]))
+    with pytest.raises(ValueError, match="top_n"):
+        graph.invoke_graph(build_graph(deps), QUESTION, top_n=0)
+
+
+def test_stream_graph_yields_node_updates_and_the_final_state():
+    def make():
+        store = FakePaperStore([paper(n) for n in range(1, 11)])
+        deps, _ = make_deps(FakeArxiv({}), store, FakeCritic([ids(*range(1, 11))]))
+        return build_graph(deps)
+
+    chunks = list(graph.stream_graph(make(), QUESTION, top_n=3))
+
+    nodes = [next(iter(c)) for mode, c in chunks if mode == "updates"]
+    assert nodes == [
+        "rewrite_query",
+        "fetch_candidates",
+        "index_candidates",
+        "retrieve",
+        "critique",
+        "finalize",
+    ]
+    final_state = [c for mode, c in chunks if mode == "values"][-1]
+    expected = graph.invoke_graph(make(), QUESTION, top_n=3)
+    assert final_state["final"] == expected["final"]
+    assert final_state["history"] == expected["history"]

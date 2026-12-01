@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 
 from app.embeddings import Embedder
-from app.schemas import Critique, Paper, PaperVerdict, SearchPlan
+from app.schemas import RELEVANT_SCORE, Critique, Paper, PaperVerdict, SearchPlan
 from app.sources import ArxivFetchError
 
 
@@ -230,24 +230,68 @@ class FakePaperStore:
 
 
 class FakeCritic:
-    """Call i marks the ids in relevant_sets[i] relevant (the last set repeats)."""
+    """Call i scores papers using grades[i] (the last entry repeats).
 
-    def __init__(self, relevant_sets: list[set[str]]) -> None:
-        self.relevant_sets = relevant_sets
+    An entry is either a set of ids, which score RELEVANT_SCORE (2) while all
+    others score 0, or a dict of id -> score, where missing ids score 0.
+    """
+
+    def __init__(self, grades: list[set[str] | dict[str, int]]) -> None:
+        self.grades = grades
         self.calls: list[list[str]] = []
 
     def __call__(self, question: str, papers: Sequence[Paper]) -> Critique:
         i = len(self.calls)
         self.calls.append([p.arxiv_id for p in papers])
-        relevant = self.relevant_sets[min(i, len(self.relevant_sets) - 1)]
+        entry = self.grades[min(i, len(self.grades) - 1)]
+        scores = (
+            entry if isinstance(entry, dict) else dict.fromkeys(entry, RELEVANT_SCORE)
+        )
         return Critique(
             verdicts=[
                 PaperVerdict(
                     arxiv_id=p.arxiv_id,
-                    relevant=p.arxiv_id in relevant,
+                    score=scores.get(p.arxiv_id, 0),
                     reason=f"reason {p.arxiv_id}",
                 )
                 for p in papers
             ],
             feedback=f"feedback {i}",
         )
+
+
+class FakeGraph:
+    """Stands in for a compiled graph: records invoke/stream calls.
+
+    invoke returns `state`; stream yields the canned (mode, chunk) `chunks`.
+    If `error` is set, invoke raises it, and stream raises it after the first
+    chunk (a failure partway through a run).
+    """
+
+    def __init__(
+        self,
+        state: dict[str, Any] | None = None,
+        error: Exception | None = None,
+        chunks: list[tuple[str, Any]] | None = None,
+    ) -> None:
+        self.state = state or {"final": [], "history": []}
+        self.error = error
+        self.chunks = chunks or []
+        self.calls: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        self.stream_modes: list[Any] = []
+
+    def invoke(self, state: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append((state, config))
+        if self.error is not None:
+            raise self.error
+        return self.state
+
+    def stream(
+        self, state: dict[str, Any], config: dict[str, Any], *, stream_mode: Any
+    ) -> Iterator[tuple[str, Any]]:
+        self.calls.append((state, config))
+        self.stream_modes.append(stream_mode)
+        for i, chunk in enumerate(self.chunks):
+            if self.error is not None and i == 1:
+                raise self.error
+            yield chunk

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import operator
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Annotated, Any, Literal, TypedDict, cast
@@ -50,6 +50,8 @@ class AgentState(TypedDict, total=False):
     search_queries: list[str]  # arXiv queries for this iteration
     iteration: int  # how many rewrite passes have run
     max_iterations: int
+    fetch: bool  # False: skip arXiv and use only papers already in the index
+    top_n: int  # how many papers finalize keeps
     fetched: list[Paper]  # new papers from arXiv this iteration
     candidates: list[tuple[Paper, float]]  # top-k from the index, with scores
     graded: list[GradedPaper]  # candidates after critique
@@ -124,6 +126,8 @@ def build_graph(deps: GraphDeps) -> CompiledStateGraph:
 
     def fetch_candidates(state: AgentState) -> dict[str, Any]:
         fetched: list[Paper] = []
+        if not state.get("fetch", True):
+            return {"fetched": fetched}
         for query in state["search_queries"]:
             try:
                 fetched.extend(deps.fetch_arxiv(query, FETCH_PER_QUERY))
@@ -149,13 +153,13 @@ def build_graph(deps: GraphDeps) -> CompiledStateGraph:
         result = deps.critique(state["question"], [paper for paper, _ in candidates])
         verdicts = {v.arxiv_id: v for v in result.verdicts}
         graded = []
-        for paper, score in candidates:
+        for paper, vector_score in candidates:
             verdict = verdicts.get(paper.arxiv_id)
             graded.append(
                 GradedPaper(
                     paper=paper,
-                    score=score,
-                    relevant=verdict is not None and verdict.relevant,
+                    vector_score=vector_score,
+                    critique_score=verdict.score if verdict else 0,
                     reason=verdict.reason if verdict else "Not graded.",
                 )
             )
@@ -169,10 +173,17 @@ def build_graph(deps: GraphDeps) -> CompiledStateGraph:
 
     def finalize(state: AgentState) -> dict[str, Any]:
         relevant = [g for g in state.get("graded", []) if g.relevant]
-        relevant.sort(key=lambda g: g.score, reverse=True)
+        # Tuples compare element by element: critique score first, and the
+        # vector score only breaks ties between equal critique scores.
+        relevant.sort(key=lambda g: (g.critique_score, g.vector_score), reverse=True)
         final = [
-            Recommendation(paper=g.paper, score=g.score, reason=g.reason)
-            for g in relevant[:TOP_N]
+            Recommendation(
+                paper=g.paper,
+                critique_score=g.critique_score,
+                vector_score=g.vector_score,
+                reason=g.reason,
+            )
+            for g in relevant[: state.get("top_n", TOP_N)]
         ]
         return {"final": final}
 
@@ -194,6 +205,76 @@ def build_graph(deps: GraphDeps) -> CompiledStateGraph:
     return graph.compile()
 
 
+def build_default_graph() -> CompiledStateGraph:
+    """The compiled graph over the real dependencies; build once and reuse.
+
+    Per-request options (fetch, top_n) go in the state, so one graph serves all.
+    """
+    return build_graph(default_deps(fetch=True))
+
+
+def prepare_run(
+    question: str,
+    *,
+    max_iterations: int = DEFAULT_MAX_ITERATIONS,
+    fetch: bool = True,
+    top_n: int = TOP_N,
+) -> tuple[AgentState, dict[str, Any]]:
+    """Validate the options and return (initial state, run config) for one run."""
+    if not question.strip():
+        raise ValueError("question must not be empty")
+    if max_iterations < 1:
+        raise ValueError("max_iterations must be at least 1")
+    if top_n < 1:
+        raise ValueError("top_n must be at least 1")
+    initial: AgentState = {
+        "question": question,
+        "iteration": 0,
+        "max_iterations": max_iterations,
+        "fetch": fetch,
+        "top_n": top_n,
+        "feedback": None,
+        "history": [],
+    }
+    return initial, {"recursion_limit": recursion_limit(max_iterations)}
+
+
+def invoke_graph(
+    graph: CompiledStateGraph,
+    question: str,
+    *,
+    max_iterations: int = DEFAULT_MAX_ITERATIONS,
+    fetch: bool = True,
+    top_n: int = TOP_N,
+) -> AgentState:
+    """Run an already-compiled graph on one question and return the final state."""
+    initial, config = prepare_run(
+        question, max_iterations=max_iterations, fetch=fetch, top_n=top_n
+    )
+    return graph.invoke(initial, config)
+
+
+def stream_graph(
+    graph: CompiledStateGraph,
+    question: str,
+    *,
+    max_iterations: int = DEFAULT_MAX_ITERATIONS,
+    fetch: bool = True,
+    top_n: int = TOP_N,
+) -> Iterator[tuple[str, Any]]:
+    """Run the graph step by step, yielding (mode, chunk) pairs as it goes.
+
+    Two stream modes at once:
+    - ("updates", {node_name: partial_update}) after each node finishes;
+    - ("values", full_state) after each step, so the last one is the final state
+      (with reducers like history's operator.add already applied).
+    """
+    initial, config = prepare_run(
+        question, max_iterations=max_iterations, fetch=fetch, top_n=top_n
+    )
+    return graph.stream(initial, config, stream_mode=["updates", "values"])
+
+
 def run_graph(
     question: str,
     *,
@@ -203,19 +284,8 @@ def run_graph(
     """Run the agent and return the full final state (handy for debugging)."""
     if not question.strip():
         raise ValueError("question must not be empty")
-    if max_iterations < 1:
-        raise ValueError("max_iterations must be at least 1")
     graph = build_graph(deps or default_deps())
-    initial: AgentState = {
-        "question": question,
-        "iteration": 0,
-        "max_iterations": max_iterations,
-        "feedback": None,
-        "history": [],
-    }
-    return graph.invoke(
-        initial, config={"recursion_limit": recursion_limit(max_iterations)}
-    )
+    return invoke_graph(graph, question, max_iterations=max_iterations)
 
 
 def run_agent(

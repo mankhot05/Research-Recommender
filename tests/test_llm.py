@@ -6,7 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from app import llm
-from app.schemas import Critique, PaperVerdict, SearchPlan
+from app.schemas import SCORE_RUBRIC, Critique, PaperVerdict, SearchPlan
 from tests.fakes import FakeChatModel, make_paper
 
 
@@ -66,8 +66,8 @@ def test_critique_grades_all_papers_in_one_call():
     papers = [make_paper("2401.00001"), make_paper("2401.00002")]
     reply = Critique(
         verdicts=[
-            PaperVerdict(arxiv_id="2401.00002", relevant=False, reason="Off topic."),
-            PaperVerdict(arxiv_id="2401.00001", relevant=True, reason="Direct hit."),
+            PaperVerdict(arxiv_id="2401.00002", score=0, reason="Off topic."),
+            PaperVerdict(arxiv_id="2401.00001", score=3, reason="Direct hit."),
         ],
         feedback="Missing recent work.",
     )
@@ -83,26 +83,32 @@ def test_critique_grades_all_papers_in_one_call():
     assert "[2401.00001]" in human[1] and "[2401.00002]" in human[1]
     # Output follows input order, not the model's order.
     assert [v.arxiv_id for v in result.verdicts] == ["2401.00001", "2401.00002"]
-    assert result.verdicts[0].relevant is True
+    assert [v.score for v in result.verdicts] == [3, 0]
     assert result.feedback == "Missing recent work."
+
+
+def test_critique_prompt_includes_the_score_rubric():
+    # One rubric feeds both the prompt and the PaperVerdict schema.
+    assert SCORE_RUBRIC in llm.CRITIQUE_SYSTEM_PROMPT
+    assert SCORE_RUBRIC in PaperVerdict.model_fields["score"].description
 
 
 def test_critique_drops_unknown_fills_missing_and_strips_versions():
     papers = [make_paper("2401.00001"), make_paper("2401.00002")]
     reply = Critique(
         verdicts=[
-            PaperVerdict(arxiv_id="2401.00001v3", relevant=True, reason="First."),
-            PaperVerdict(arxiv_id="2401.00001", relevant=False, reason="Duplicate."),
-            PaperVerdict(arxiv_id="9999.99999", relevant=True, reason="Invented."),
+            PaperVerdict(arxiv_id="2401.00001v3", score=3, reason="First."),
+            PaperVerdict(arxiv_id="2401.00001", score=0, reason="Duplicate."),
+            PaperVerdict(arxiv_id="9999.99999", score=3, reason="Invented."),
         ],
         feedback="",
     )
 
     result = llm.critique("q", papers, model=FakeChatModel(reply))
 
-    assert [(v.arxiv_id, v.relevant, v.reason) for v in result.verdicts] == [
-        ("2401.00001", True, "First."),
-        ("2401.00002", False, llm.NOT_GRADED_REASON),
+    assert [(v.arxiv_id, v.score, v.reason) for v in result.verdicts] == [
+        ("2401.00001", 3, "First."),
+        ("2401.00002", 0, llm.NOT_GRADED_REASON),
     ]
 
 
@@ -117,6 +123,12 @@ def test_critique_with_no_papers_skips_the_llm():
 
 
 def test_paper_verdict_reason_is_one_line():
-    verdict = PaperVerdict(arxiv_id="x", relevant=True, reason="Good\n  fit.\n")
+    verdict = PaperVerdict(arxiv_id="x", score=2, reason="Good\n  fit.\n")
 
     assert verdict.reason == "Good fit."
+
+
+@pytest.mark.parametrize("score", [-1, 4])
+def test_paper_verdict_score_must_be_0_to_3(score):
+    with pytest.raises(ValidationError):
+        PaperVerdict(arxiv_id="x", score=score, reason="r")

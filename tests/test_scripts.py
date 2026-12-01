@@ -353,7 +353,9 @@ def test_recommend_prints_iterations_and_top_papers(monkeypatch, capsys):
     assert "Iteration 2: 6 of 9 relevant\n  - query 2\n" in out
     assert "Top 5:" in out
     assert (
-        "1. Paper 9 (2024)\n   https://arxiv.org/abs/2401.00009\n   reason 2401.00009\n"
+        "1. Paper 9 (2024) [score 2/3]\n"
+        "   https://arxiv.org/abs/2401.00009\n"
+        "   reason 2401.00009\n"
     ) in out
     assert "5. Paper 3 (2024)" in out  # relevant by score: 9, 8, 5, 4, 3
     assert "6. " not in out
