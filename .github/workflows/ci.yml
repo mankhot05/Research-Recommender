@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Least privilege: the workflow only needs to read the code.
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (core install)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          # Dependencies come from pyproject.toml, not requirements*.txt (the default key).
+          cache-dependency-path: pyproject.toml
+      - name: Install core + dev dependencies (no scientific extra, so no PyTorch)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      # No API keys on purpose: OpenAI, Pinecone and arXiv are faked in the tests.
+      - name: Run tests
+        run: python -m pytest -q
+
+  docker:
+    name: Docker build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build the production image
+        run: docker build .

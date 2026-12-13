@@ -192,6 +192,38 @@ def no_model_loading(monkeypatch):
     monkeypatch.setattr(embeddings, "_load_sentence_transformer", refuse)
 
 
+@pytest.fixture
+def scientific_installed(monkeypatch):
+    """Pretend the "scientific" extra is installed, so tests pass on a core install."""
+    monkeypatch.setattr(embeddings, "_sentence_transformers_installed", lambda: True)
+
+
+@pytest.fixture
+def scientific_missing(monkeypatch):
+    """Pretend the "scientific" extra is not installed."""
+    monkeypatch.setattr(embeddings, "_sentence_transformers_installed", lambda: False)
+
+
+@pytest.mark.parametrize("name", ["scincl", "specter"])
+def test_local_embedder_without_scientific_extra_raises(
+    clean_env, scientific_missing, name
+):
+    with pytest.raises(EmbedderConfigError, match=r'pip install -e "\.\[scientific\]"'):
+        get_embedder(name)
+
+
+def test_local_embedder_with_given_model_skips_extra_check(scientific_missing):
+    embedder = SciNCLEmbedder(model=FakeSentenceTransformer())
+
+    assert embedder.embed_query("abc")[0] == 3.0
+
+
+def test_openai_embedder_does_not_need_scientific_extra(clean_env, scientific_missing):
+    clean_env.setenv("OPENAI_API_KEY", "sk-test")
+
+    assert isinstance(get_embedder("openai"), OpenAIEmbedder)
+
+
 @pytest.mark.parametrize(("cls", "name", "model_id"), LOCAL_EMBEDDERS)
 def test_local_embedder_metadata(cls, name, model_id):
     assert cls.name == name
@@ -202,7 +234,7 @@ def test_local_embedder_metadata(cls, name, model_id):
 
 @pytest.mark.parametrize(("cls", "name", "model_id"), LOCAL_EMBEDDERS)
 def test_get_embedder_builds_local_models_without_loading(
-    clean_env, no_model_loading, cls, name, model_id
+    clean_env, no_model_loading, scientific_installed, cls, name, model_id
 ):
     assert isinstance(get_embedder(name), cls)
     clean_env.setenv("EMBEDDER", name)
@@ -259,7 +291,7 @@ def test_local_wrong_dimension_raises(method):
         getattr(embedder, method)(arg)
 
 
-def test_local_model_loads_lazily_on_first_use(monkeypatch):
+def test_local_model_loads_lazily_on_first_use(monkeypatch, scientific_installed):
     loaded = []
 
     def fake_load(model_id):
@@ -311,7 +343,7 @@ def test_load_sentence_transformer_builds_each_model_once(monkeypatch):
 
 @pytest.mark.parametrize(("available", "device"), [(True, "mps"), (False, "cpu")])
 def test_device_prefers_apple_mps(monkeypatch, available, device):
-    import torch
+    torch = pytest.importorskip("torch")  # Only with the "scientific" extra.
 
     monkeypatch.setattr(torch.backends.mps, "is_available", lambda: available)
 

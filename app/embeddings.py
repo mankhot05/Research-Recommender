@@ -7,10 +7,15 @@ Each embedder also decides how a paper is turned into text (format_paper),
 because models are trained on different input formats: OpenAI gets
 "title\\n\\nabstract", while SciNCL and SPECTER were trained on
 "title[SEP]abstract".
+
+The local models (SciNCL, SPECTER) need the optional "scientific" extra, which
+pulls in PyTorch. sentence-transformers and torch are only imported when one of
+them actually loads, so the API runs on a core install with EMBEDDER=openai.
 """
 
 from __future__ import annotations
 
+import importlib.util
 from collections.abc import Callable, Sequence
 from functools import cache
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
@@ -25,6 +30,7 @@ if TYPE_CHECKING:
 
 OPENAI_EMBEDDING_MODEL = "text-embedding-3-small"
 OPENAI_EMBEDDING_DIMENSION = 1536
+SCIENTIFIC_INSTALL_HINT = 'install with pip install -e ".[scientific]"'
 
 
 class EmbedderConfigError(RuntimeError):
@@ -95,6 +101,11 @@ class OpenAIEmbedder:
         return _check_vectors(self.name, self.dimension, [vector], 1)[0]
 
 
+def _sentence_transformers_installed() -> bool:
+    """True if the optional "scientific" extra is installed (checked without importing it)."""
+    return importlib.util.find_spec("sentence_transformers") is not None
+
+
 def _device() -> str:
     """Apple's GPU (mps) when available, otherwise the CPU."""
     import torch
@@ -124,6 +135,12 @@ class SentenceTransformerEmbedder:
     batch_size = 16
 
     def __init__(self, model: SentenceTransformer | None = None) -> None:
+        # Fail at build time, not on first use, if the optional extra is missing.
+        if model is None and not _sentence_transformers_installed():
+            raise EmbedderConfigError(
+                f"The {self.name} embedder needs sentence-transformers; "
+                f"{SCIENTIFIC_INSTALL_HINT}"
+            )
         # None means "load on first use", so building an embedder downloads nothing.
         self._model = model
 

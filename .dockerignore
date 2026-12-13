@@ -1,0 +1,22 @@
+# Keep secrets, local environments and anything the image doesn't need out of
+# the build context.
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+.git/
+.claude/
+data/
+tests/
+docs/
+.Rhistory
+*.egg-info/
+
+# Caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.DS_Store
