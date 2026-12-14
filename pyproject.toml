@@ -30,7 +30,7 @@ dependencies = [
 # Local SciNCL/SPECTER embedders (pulls in PyTorch).
 scientific = ["sentence-transformers"]
 # Test and lint tools.
-dev = ["pytest", "ruff"]
+dev = ["pytest", "ruff", "numpy"]
 
 [tool.setuptools]
 packages = ["app"]
